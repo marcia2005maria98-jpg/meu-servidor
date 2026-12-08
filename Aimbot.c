@@ -1,142 +1,138 @@
-#include <iostream>
-#include <fstream>
-#include <cmath>
+#include <jni.h>
+#include <android/log.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <cstring>
+#include <cmath>
 #include <vector>
+#include <algorithm>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
 
-// Configurações Globais
-// NOTA: Estes offsets devem ser atualizados conforme as atualizações do Free Fire.
-// Use ferramentas como GameGuardian para encontrar os novos endereços base.
-#define TARGET_PID 0 // 0 significa usar o primeiro processo encontrado com o nome 'freefire'
+#define LOG_TAG "FF_Aimbot_Pro"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-// Endereços Base (Exemplo para uma build específica - VERIFIQUE OS SEUS!)
-// Em jogos modernos, isso é geralmente um ponteiro global ou um endereço fixo no .bss
-static uintptr_t BASE_ADDRESS = 0x00A342EFC; 
-
-// Offsets relativos ao BASE_ADDRESS
-struct Offsets {
-    uintptr_t camera_pitch;   // Ângulo vertical da câmera
-    uintptr_t camera_yaw;     // Ângulo horizontal da câmera
-    uintptr_t head_x;         // Posição X da cabeça do inimigo alvo
-    uintptr_t head_y;         // Posição Y da cabeça do inimigo alvo
-    uintptr_t head_z;         // Posição Z da cabeça do inimigo alvo
+// Estrutura de Alvo
+struct Target {
+    int x;
+    int y;
 };
 
-OffSet OFFSETS = {
-    .camera_pitch = 0x1234, // Exemplo: Offset para Pitch
-    .camera_yaw   = 0x1238, // Exemplo: Offset para Yaw
-    .head_x       = 0x500,  // Exemplo: Offset X Cabeça
-    .head_y       = 0x504,  // Exemplo: Offset Y Cabeça
-    .head_z       = 0x508   // Exemplo: Offset Z Cabeça
-};
+/**
+ * Envia evento de toque usando InputManager nativo (mais rápido que Java)
+ */
+void sendTouchNative(JNIEnv* env, jobject context, int action, float x, float y) {
+    // Obter InputManager via JNI (única forma confiável sem root profundo)
+    jclass activityClass = env->GetObjectClass(context);
+    jmethodID getSystemServiceId = env->GetStaticMethodID(
+        activityClass, 
+        "getSystemService", 
+        "(Ljava/lang/String;)Ljava/lang/Object;"
+    );
+    
+    jstring serviceName = env->NewStringUTF("input");
+    jobject inputManager = env->CallObjectMethod(context, getSystemServiceId, serviceName);
+    
+    if (!inputManager) return;
 
-// Função para ler float da memória
-float readFloat(int fd, uintptr_t address) {
-    lseek(fd, address, SEEK_SET);
-    float value;
-    read(fd, &value, sizeof(float));
-    return value;
+    // Criar MotionEvent via JNI (necessário para o InputManager aceitar)
+    jclass motionEventClass = env->FindClass("android/view/MotionEvent");
+    jmethodID obtainId = env->GetStaticMethodID(
+        motionEventClass,
+        "obtain",
+        "(JJIIFFFFI)Landroid/view/MotionEvent;"
+    );
+
+    jlong downTime = android::system::elapsedRealtime();
+    jlong eventTime = android::system::elapsedRealtime();
+    
+    // Ajustar ação (0=DOWN, 1=UP, 2=MOTION_MOVE)
+    jint actionInt = static_cast<jint>(action);
+
+    jobject motionEvent = env->CallStaticObjectMethod(
+        motionEventClass,
+        obtainId,
+        downTime,
+        eventTime,
+        actionInt, 
+        1, 
+        0, 
+        0, 
+        0, 
+        x, 
+        y, 
+        1.0f, 
+        1.0f, 
+        0
+    );
+
+    if (motionEvent) {
+        jmethodID injectEventId = env->GetMethodID(
+            env->FindClass("android/view/InputManager"),
+            "injectInputEvent",
+            "(Landroid/view/InputEvent;I)Z"
+        );
+        
+        // 0 = INPUT_EVENT_INJECTION_SYNC
+        env->CallBooleanMethod(inputManager, injectEventId, motionEvent, 0);
+        
+        // Limpar referência local
+        env->DeleteLocalRef(motionEvent);
+    }
 }
 
-// Função para escrever float na memória
-void writeFloat(int fd, uintptr_t address, float value) {
-    lseek(fd, address, SEEK_SET);
-    write(fd, &value, sizeof(float));
+/**
+ * Move o dedo suavemente de ponto A até ponto B (Easing)
+ * Isso faz o aim parecer humano e não robótico.
+ */
+void smoothMoveToTarget(JNIEnv* env, jobject context, int startX, int startY, int endX, int endY, int steps = 5) {
+    for (int i = 1; i <= steps; ++i) {
+        // Interpolação linear simples
+        float t = static_cast<float>(i) / steps;
+        int currentX = startX + static_cast<int>((endX - startX) * t);
+        int currentY = startY + static_cast<int>((endY - startY) * t);
+        
+        // Enviar movimento
+        sendTouchNative(env, context, 2, currentX, currentY); // 2 = ACTION_MOVE
+        
+        usleep(10000); // 10ms entre cada passo (ajuste para mais suavidade)
+    }
 }
 
-// Calcular ângulo necessário para mirar na cabeça
-void calculateAim(float playerX, float playerY, float playerZ, 
-                  float targetX, float targetY, float targetZ, 
-                  float& outPitch, float& outYaw) {
-    
-    float dx = targetX - playerX;
-    float dy = targetY - playerY;
-    float dz = targetZ - playerZ;
+/**
+ * Função Principal: Detecta, Calcula e Atira
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_com_seupacote_aimbot_AimbotService_executeAim(JNIEnv* env, jobject thiz, jobject context) {
+    LOGI("Executando Aimbot Pro...");
 
-    // Distância horizontal
-    float hDist = sqrt(dx*dx + dy*dy);
+    // 1. DETECÇÃO DE ALVO
+    // Em um app real, você usaria AccessibilityNodeInfo ou OpenCV aqui.
+    // Para este exemplo, vamos simular que encontramos um inimigo no canto superior direito.
+    // Você deve substituir isso pela sua lógica de detecção real.
+    Target enemy = {800, 400}; // Exemplo: Coordenada do inimigo na tela
     
-    // Pitch (Vertical): atan2(dz, hDist)
-    // Yaw (Horizontal): atan2(dy, dx)
-    // Nota: A fórmula exata depende da convenção de coordenadas do Free Fire (Unity/Unreal)
+    // Posição atual do seu crosshair (geralmente centro da tela)
+    int screenWidth = 1080;
+    int screenHeight = 2340;
+    int myCrosshairX = screenWidth / 2;
+    int myCrosshairY = screenHeight / 2;
+
+    // 2. CÁLCULO DE DISTÂNCIA
+    float dist = std::sqrt(std::pow(enemy.x - myCrosshairX, 2) + std::pow(enemy.y - myCrosshairY, 2));
     
-    outPitch = atan2(dz, hDist) * (180.0f / M_PI);
-    outYaw   = atan2(dy, dx) * (180.0f / M_PI);
-}
-
-int main() {
-    std::cout << "[*] Iniciando Aimbot para Free Fire..." << std::endl;
-
-    // Abrir acesso à memória do processo
-    // Em Android, lemos /proc/<pid>/mem
-    int pid = TARGET_PID;
-    if (pid == 0) {
-        // Tentar encontrar o PID do Free Fire automaticamente
-        std::ifstream proc("/proc/net/tcp");
-        std::string line;
-        while (std::getline(proc, line)) {
-            if (line.find("freefire") != std::string::npos) {
-                // Parse simples do PID (depende do formato exato do /proc)
-                // Esta é uma simplificação. Na prática, use /proc/[pid]/cmdline
-                break;
-            }
-        }
-        // Assumindo PID 12345 para exemplo se não encontrar
-        pid = 12345; 
+    if (dist > 1000) { // Se estiver muito longe, não mira (opcional)
+        LOGI("Alvo muito longe.");
+        return;
     }
 
-    std::string memPath = "/proc/" + std::to_string(pid) + "/mem";
-    int memFd = open(memPath.c_str(), O_RDWR);
-    if (memFd < 0) {
-        std::cerr << "[!] Erro: Abra o app como Root ou use GDB." << std::endl;
-        return 1;
-    }
+    LOGI("Mirando em: %d, %d | Distância: %.2f", enemy.x, enemy.y, dist);
 
-    // Mapa de memória para leitura rápida
-    void* memMap = mmap(NULL, 0xFFFFFFFF, PROT_READ | PROT_WRITE, MAP_SHARED, memFd, 0);
+    // 3. EXECUÇÃO DO AIM
+    // Passo 1: Mover o dedo suavemente até o alvo
+    smoothMoveToTarget(env, context, myCrosshairX, myCrosshairY, enemy.x, enemy.y, 6);
     
-    bool aimEnabled = true;
-    float smoothing = 0.2f; // Fator de suavização (0.0 a 1.0)
-
-    while (true) {
-        if (aimEnabled) {
-            // 1. Ler posição da câmera atual (para saber onde estamos mirando)
-            float currentPitch = readFloat(memFd, BASE_ADDRESS + OFFSETS.camera_pitch);
-            float currentYaw = readFloat(memFd, BASE_ADDRESS + OFFSETS.camera_yaw);
-
-            // 2. Ler posição da cabeça do inimigo
-            float headX = readFloat(memFd, BASE_ADDRESS + OFFSETS.head_x);
-            float headY = readFloat(memFd, BASE_ADDRESS + OFFSETS.head_y);
-            float headZ = readFloat(memFd, BASE_ADDRESS + OFFSETS.head_z);
-
-            // 3. Ler posição do jogador (para calcular o ângulo relativo)
-            // NOTA: Você precisa dos offsets da posição do jogador também!
-            // Exemplo:
-            float playerX = readFloat(memFd, BASE_ADDRESS + 0x100); 
-            float playerY = readFloat(memFd, BASE_ADDRESS + 0x104);
-            float playerZ = readFloat(memFd, BASE_ADDRESS + 0x108);
-
-            // 4. Calcular nova mira
-            float newPitch, newYaw;
-            calculateAim(playerX, playerY, playerZ, headX, headY, headZ, newPitch, newYaw);
-
-            // 5. Aplicar Suavização (Smoothing) para parecer humano
-            float finalPitch = currentPitch + (newPitch - currentPitch) * smoothing;
-            float finalYaw = currentYaw + (newYaw - currentYaw) * smoothing;
-
-            // 6. Escrever na memória
-            writeFloat(memFd, BASE_ADDRESS + OFFSETS.camera_pitch, finalPitch);
-            writeFloat(memFd, BASE_ADDRESS + OFFSETS.camera_yaw, finalYaw);
-        }
-
-        // Pequeno delay para não consumir CPU excessiva
-        usleep(10000); // 10ms
-    }
-
-    close(memFd);
-    munmap(memMap, 0xFFFFFFFF);
-    return 0;
+    // Passo 2: Dar um tap rápido para atirar/mudar de arma
+    sendTouchNative(env, context, 0, enemy.x, enemy.y); // DOWN
+    usleep(50000); // Segura o toque por 50ms
+    sendTouchNative(env, context, 1, enemy.x, enemy.y); // UP
 }
